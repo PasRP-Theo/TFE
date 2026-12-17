@@ -10,6 +10,7 @@ import { buildChildEnv }          from '../utils/childEnv.js';
 import { getInternalToken }       from '../security/deviceAuth.js';
 import { getRetentionPolicy }     from '../retention/policy.js';
 import { resolveCameraSourceUrl } from './credentials.js';
+import { getHostFromStreamUrl, isAllowedStreamUrl } from '../utils/streamUtils.js';
 
 const __dirname     = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT  = path.resolve(__dirname, '..', '..', '..');
@@ -503,6 +504,67 @@ async function resolveHttpStreamUrl(sourceUrl) {
   return resolved || sourceUrl;
 }
 
+// ── détecteur IA ────────────────────────────────────────────────────────────
+
+// détection permanente des caméras sans Pi (AI_ALWAYS_ON=false : pendant le live seulement)
+const AI_ALWAYS_ON = process.env.AI_ALWAYS_ON !== 'false';
+const AI_RESTART_DELAY_MS = 10_000;
+
+function spawnDetector(id, sourceUrl) {
+  const aiScript = path.join(PROJECT_ROOT, 'server', 'motion_detector.py');
+  if (!existsSync(aiScript)) return null;
+  const venvPython = path.join(PROJECT_ROOT, 'venv', 'bin', 'python');
+  const pythonBin  = os.platform() === 'win32' ? 'python' : (existsSync(venvPython) ? venvPython : 'python3');
+  const aiProc = spawn(pythonBin, [aiScript], {
+    env: buildChildEnv({
+      CAMERA_ID: id,
+      RTSP_URL: sourceUrl,
+      SERVER_HOST: '127.0.0.1',
+      SERVER_PORT: String(process.env.PORT || 4000),
+      SENTYS_INTERNAL_TOKEN: getInternalToken(),
+    }),
+  });
+  aiProc.stdout.on('data', d => console.log(`[CAM ${id} IA] ${redactText(d.toString().trim())}`));
+  aiProc.stderr.on('data', d => {
+    const msg = d.toString().trim();
+    if (!msg.includes('GStreamer warning') && !msg.includes('error while decoding'))
+      console.error(`[CAM ${id} IA] ${redactText(msg)}`);
+  });
+  aiProc.on('error', err => console.error(`[CAM ${id} IA] ${err.message}`));
+  aiProc.on('close', code => {
+    const s = states.get(id);
+    if (s?.aiProc !== aiProc) return; // arrêt voulu ou déjà remplacé
+    s.aiProc = null;
+    if (!s.persistentAi) return;
+    console.warn(`[CAM ${id} IA] Détecteur arrêté (code ${code}), relance dans ${AI_RESTART_DELAY_MS / 1000}s`);
+    setTimeout(() => {
+      const cur = states.get(id);
+      if (cur?.persistentAi && !cur.aiProc && cur.status !== 'paused') cur.aiProc = spawnDetector(id, cur.sourceUrl);
+    }, AI_RESTART_DELAY_MS);
+  });
+  console.log(`[CAM ${id}] IA démarrée`);
+  return aiProc;
+}
+
+// un Pi signale lui-même les mouvements et n'émet que sur demande : pas de détecteur permanent
+async function hasPiNode(camera) {
+  const { rows } = await pool.query(
+    `SELECT 1 FROM camera_nodes WHERE source <> 'ia_detector' AND (stream_url = $1 OR host = $2) LIMIT 1`,
+    [camera.rtsp_url, getHostFromStreamUrl(camera.rtsp_url)]
+  );
+  return rows.length > 0;
+}
+
+// caméra IP sans Pi : sans ce détecteur, rien n'est détecté quand personne ne regarde
+async function startPersistentDetector(camera) {
+  if (!AI_ALWAYS_ON || await hasPiNode(camera)) return;
+  const id = String(camera.id);
+  const s = states.get(id);
+  if (!s || s.status === 'stopped' || s.status === 'paused') return;
+  s.persistentAi = true;
+  if (!s.aiProc) s.aiProc = spawnDetector(id, s.sourceUrl);
+}
+
 // veille : URL résolue, prête à streamer (pas de FFmpeg)
 export async function startCamera(camera) {
   const id  = String(camera.id);
@@ -511,12 +573,28 @@ export async function startCamera(camera) {
   if (cur?.aiProc) { cur.aiProc.kill('SIGKILL'); }
 
   let sourceUrl = resolveCameraSourceUrl(camera);
+  if (!isAllowedStreamUrl(sourceUrl)) {
+    console.error(`[CAM ${id}] Adresse de flux non autorisée : caméra ignorée`);
+    return;
+  }
   const isRtsp  = /^rtsp:/i.test(sourceUrl);
-  if (!isRtsp && sourceUrl) sourceUrl = await resolveHttpStreamUrl(sourceUrl);
+  if (!isRtsp) sourceUrl = await resolveHttpStreamUrl(sourceUrl);
 
   states.set(id, { proc: null, aiProc: null, status: 'watching', recording: false, startedAt: null, hlsUrl: null, sourceUrl });
   broadcast(id);
   console.log(`[CAM ${id}] En veille → ${redactStreamUrl(sourceUrl)}`);
+  await startPersistentDetector(camera).catch(err => console.error(`[CAM ${id} IA] ${err.message}`));
+}
+
+/**
+ * Démarrage demandé par un utilisateur : recrée l'état si la caméra avait été arrêtée
+ * (STOP le supprime, et startHlsStream s'annule sans état).
+ * @returns {Promise<boolean>} le flux tourne
+ */
+export async function startLiveStream(camera) {
+  if (!states.has(String(camera.id))) await startCamera(camera);
+  await startHlsStream(camera);
+  return getState(camera.id).status === 'running';
 }
 
 // démarrage FFmpeg HLS + IA
@@ -529,12 +607,14 @@ export async function startHlsStream(camera) {
   const startToken = Date.now();
   if (cur) cur._startToken = startToken;
 
-  // tue IA existante (sera relancée)
-  if (cur?.aiProc) {
-    cur.aiProc.kill('SIGKILL');
+  // tue IA existante (sera relancée), sauf le détecteur permanent
+  if (cur?.aiProc && !cur.persistentAi) {
+    const oldAi = cur.aiProc;
+    cur.aiProc = null;
+    oldAi.kill('SIGKILL');
     await new Promise(resolve => {
       const t = setTimeout(resolve, 2000);
-      cur.aiProc.once('exit', () => { clearTimeout(t); resolve(); });
+      oldAi.once('exit', () => { clearTimeout(t); resolve(); });
     });
   }
 
@@ -616,49 +696,20 @@ export async function startHlsStream(camera) {
   proc.on('error', err => {
     console.error(`[CAM ${id}] impossible de démarrer ffmpeg : ${err.message}`);
     clearInactivityTimer(id);
-    states.set(id, { proc: null, aiProc: null, status: 'watching', recording: false, startedAt: null, hlsUrl: null, sourceUrl });
+    const s = states.get(id);
+    if (!s) return;
+    if (s.aiProc && !s.persistentAi) { const ai = s.aiProc; s.aiProc = null; ai.kill('SIGKILL'); }
+    Object.assign(s, { proc: null, status: 'watching', recording: false, startedAt: null, hlsUrl: null });
     broadcast(id);
   });
 
-  // démarrage IA
-  const aiScript = path.join(PROJECT_ROOT, 'server', 'motion_detector.py');
-  let aiProc = null;
-  if (existsSync(aiScript)) {
-    const venvPython = path.join(PROJECT_ROOT, 'venv', 'bin', 'python');
-    const pythonBin  = os.platform() === 'win32' ? 'python' : (existsSync(venvPython) ? venvPython : 'python3');
-    aiProc = spawn(pythonBin, [aiScript], {
-      env: buildChildEnv({
-        CAMERA_ID: id,
-        RTSP_URL: sourceUrl,
-        SERVER_HOST: '127.0.0.1',
-        SERVER_PORT: String(process.env.PORT || 4000),
-        SENTYS_INTERNAL_TOKEN: getInternalToken(),
-      }),
-    });
-    aiProc.stdout.on('data', d => console.log(`[CAM ${id} IA] ${redactText(d.toString().trim())}`));
-    aiProc.stderr.on('data', d => {
-      const msg = d.toString().trim();
-      if (!msg.includes('GStreamer warning') && !msg.includes('error while decoding'))
-        console.error(`[CAM ${id} IA] ${redactText(msg)}`);
-    });
-    aiProc.on('error', err => console.error(`[CAM ${id} IA] ${err.message}`));
-    console.log(`[CAM ${id}] IA démarrée`);
-  }
-
-  // annulé si état changé après spawn (race condition async)
-  {
-    const s = states.get(id);
-    if (!s || s.status === 'stopped' || s.status === 'paused' ||
-        (s._startToken !== startToken)) {
-      console.log(`[CAM ${id}] startHlsStream annulé — état changé après spawn FFmpeg (${s?.status ?? 'supprimé'})`);
-      proc.kill('SIGKILL');
-      if (aiProc) aiProc.kill('SIGKILL');
-      return;
-    }
-  }
+  // aucun await depuis la dernière vérification : l'état n'a pas pu changer
+  const previous = states.get(id);
+  const persistentAi = Boolean(previous?.persistentAi);
+  const aiProc = previous?.aiProc || spawnDetector(id, sourceUrl);
 
   const startedAt = new Date().toISOString();
-  states.set(id, { proc, aiProc, status: 'running', recording: false, startedAt, hlsUrl: null, sourceUrl });
+  states.set(id, { proc, aiProc, persistentAi, status: 'running', recording: activeRecordings.has(id), startedAt, hlsUrl: null, sourceUrl });
   broadcast(id);
   scheduleInactivity(id);
 
@@ -742,13 +793,16 @@ export function stopHlsStream(cameraId) {
   // invalide le token pour annuler tout startHlsStream concurrent
   s._startToken = Date.now();
   s.status    = 'watching';
-  s.recording = false;
   s.hlsUrl    = null;
   s.startedAt = null;
   s.proc?.kill('SIGKILL');
   s.proc = null;
-  if (s.aiProc) { s.aiProc.kill('SIGKILL'); s.aiProc = null; console.log(`[CAM ${id}] IA arrêtée`); }
-  if (activeRecordings.has(id)) { activeRecordings.get(id)?.kill('SIGKILL'); activeRecordings.delete(id); }
+  // détection permanente : elle continue sans spectateur, l'enregistrement en cours aussi
+  if (!s.persistentAi) {
+    s.recording = false;
+    if (s.aiProc) { const ai = s.aiProc; s.aiProc = null; ai.kill('SIGKILL'); console.log(`[CAM ${id}] IA arrêtée`); }
+    if (activeRecordings.has(id)) { activeRecordings.get(id)?.kill('SIGKILL'); activeRecordings.delete(id); }
+  }
   broadcast(id);
   console.log(`[CAM ${id}] Stream HLS arrêté — mode veille`);
   return true;
@@ -762,7 +816,7 @@ export function pauseCamera(cameraId) {
   s.status    = 'paused';
   s.recording = false;
   s.proc?.kill('SIGKILL');
-  if (s.aiProc) { s.aiProc?.kill('SIGKILL'); s.aiProc = null; }
+  if (s.aiProc) { const ai = s.aiProc; s.aiProc = null; ai.kill('SIGKILL'); }
   broadcast(id);
   return true;
 }
@@ -772,10 +826,10 @@ export function resumeCamera(camera) {
   const s  = states.get(id);
   if (s?.status === 'paused') {
     states.delete(id);
-    startHlsStream(camera);
+    startLiveStream(camera).catch(err => console.error(`[CAM ${id}] reprise : ${err.message}`));
     return true;
   }
-  if (!s) { startHlsStream(camera); return true; }
+  if (!s) { startLiveStream(camera).catch(err => console.error(`[CAM ${id}] reprise : ${err.message}`)); return true; }
   return false;
 }
 
@@ -825,6 +879,8 @@ export async function cleanupOldRecordings({ retentionDays = getRecordingsRetent
 export function stopAllCameras() {
   inactivityTimers.forEach(t => clearTimeout(t));
   inactivityTimers.clear();
+  reconnectTimers.forEach(t => clearTimeout(t));
+  reconnectTimers.clear();
   states.forEach((s, id) => {
     s.proc?.kill('SIGKILL');
     s.aiProc?.kill('SIGKILL');

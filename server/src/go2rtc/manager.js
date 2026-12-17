@@ -1,7 +1,8 @@
 import { spawn }           from 'child_process';
 import path                from 'path';
 import { fileURLToPath }   from 'url';
-import { maskStreamUrl }   from '../utils/streamUtils.js';
+import { maskStreamUrl, isAllowedStreamUrl } from '../utils/streamUtils.js';
+import { buildChildEnv }   from '../utils/childEnv.js';
 import { resolveCameraSourceUrl } from '../camera/credentials.js';
 
 const __dirname    = path.dirname(fileURLToPath(import.meta.url));
@@ -31,6 +32,7 @@ export function startGo2rtc() {
   return new Promise((resolve) => {
     proc = spawn(GO2RTC_BIN, ['-config', CONFIG_PATH], {
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: buildChildEnv(), // jamais les secrets du serveur (base, VAPID…)
     });
 
     let errored = false;
@@ -95,6 +97,11 @@ export function stopGo2rtc() {
 // streams REST
 export async function registerStream(cameraId, rtspUrl) {
   if (!ready) return false;
+  // go2rtc sait lancer des commandes (exec:, echo:…) : uniquement de vraies adresses de flux
+  if (!isAllowedStreamUrl(String(rtspUrl || '').replace(/^ffmpeg:/, '').replace(/#video=h264$/, ''))) {
+    console.error(`[go2rtc] Source refusée pour la caméra ${cameraId} : adresse de flux non autorisée`);
+    return false;
+  }
   const name = streamName(cameraId);
   try {
     const res = await fetch(

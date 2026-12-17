@@ -71,9 +71,9 @@ function hashToken(token) {
   return createHash('sha256').update(token).digest('hex');
 }
 
-export async function issueRefreshToken(userId, { familyId = randomUUID(), familyStartedAt = null, req } = {}) {
+export async function issueRefreshToken(userId, { familyId = randomUUID(), familyStartedAt = null, req, client = pool } = {}) {
   const token = randomBytes(32).toString('base64url');
-  await pool.query(
+  await client.query(
     `INSERT INTO refresh_tokens (user_id, family_id, token_hash, family_started_at, expires_at, user_agent, ip_address)
      VALUES ($1, $2, $3, COALESCE($4, NOW()),
              LEAST(NOW() + $5 * INTERVAL '1 day', COALESCE($4, NOW()) + $6 * INTERVAL '1 day'),
@@ -84,9 +84,15 @@ export async function issueRefreshToken(userId, { familyId = randomUUID(), famil
   return token;
 }
 
+// deux onglets partagent le cookie et peuvent le renouveler au même instant
+const ROTATION_GRACE_SECONDS = 15;
+
 /**
  * Rotation : l'ancien jeton est révoqué, un nouveau est émis dans la même famille.
- * Un jeton déjà révoqué présenté à nouveau = vol probable → toute la famille est révoquée.
+ * Un jeton déjà révoqué présenté à nouveau = vol probable → toute la famille est révoquée,
+ * sauf s'il vient d'être remplacé (ROTATION_GRACE_SECONDS) et que la famille est toujours
+ * active : renouvellement simultané. Après une déconnexion, plus aucun jeton de la famille
+ * n'est actif : le délai de grâce ne s'applique pas.
  * @returns {{ status: 'ok', userId, token } | { status: 'invalid' | 'reused', userId? }}
  */
 export async function rotateRefreshToken(presented, req) {
@@ -94,16 +100,22 @@ export async function rotateRefreshToken(presented, req) {
   try {
     await client.query('BEGIN');
     const { rows } = await client.query(
-      `SELECT id, user_id, family_id, family_started_at, revoked_at, expires_at < NOW() AS expired
+      `SELECT id, user_id, family_id, family_started_at, revoked_at, expires_at < NOW() AS expired,
+              revoked_at > NOW() - $2 * INTERVAL '1 second' AS just_rotated
        FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE`,
-      [hashToken(presented)]
+      [hashToken(presented), ROTATION_GRACE_SECONDS]
     );
     const current = rows[0];
     if (!current) {
       await client.query('ROLLBACK');
       return { status: 'invalid' };
     }
-    if (current.revoked_at) {
+    // requête séparée : elle voit le jeton émis par la rotation qui vient de se terminer
+    const concurrentRefresh = Boolean(current.revoked_at && current.just_rotated) && (await client.query(
+      'SELECT 1 FROM refresh_tokens WHERE family_id = $1 AND revoked_at IS NULL AND expires_at > NOW() LIMIT 1',
+      [current.family_id]
+    )).rows.length > 0;
+    if (current.revoked_at && !concurrentRefresh) {
       await client.query(
         'UPDATE refresh_tokens SET revoked_at = COALESCE(revoked_at, NOW()) WHERE family_id = $1',
         [current.family_id]
@@ -116,13 +128,17 @@ export async function rotateRefreshToken(presented, req) {
       await client.query('COMMIT');
       return { status: 'invalid' };
     }
-    await client.query('UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = $1', [current.id]);
-    await client.query('COMMIT');
+    if (!concurrentRefresh) {
+      await client.query('UPDATE refresh_tokens SET revoked_at = NOW() WHERE id = $1', [current.id]);
+    }
+    // même transaction : pas de session perdue si l'émission échoue
     const token = await issueRefreshToken(current.user_id, {
       familyId: current.family_id,
       familyStartedAt: current.family_started_at,
       req,
+      client,
     });
+    await client.query('COMMIT');
     return { status: 'ok', userId: current.user_id, token };
   } catch (err) {
     await client.query('ROLLBACK').catch(() => {});

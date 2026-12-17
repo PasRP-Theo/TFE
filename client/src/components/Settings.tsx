@@ -130,6 +130,7 @@ function TabSettings() {
   const [securitySaving, setSecuritySaving] = useState(false);
   const [showPin, setShowPin] = useState(false);
   const [newPin, setNewPin] = useState('');
+  const [currentPin, setCurrentPin] = useState('');
 
   useEffect(() => {
     setDraftConfig(config);
@@ -267,13 +268,18 @@ function TabSettings() {
       setSecurityError('Ce PIN est trop courant, choisissez-en un autre.');
       return;
     }
+    if (draftConfig.pinConfigured && !currentPin) {
+      setSecurityError('Saisissez le PIN actuel pour le changer.');
+      return;
+    }
     setSecurityError('');
     setSecuritySuccess('');
     setSecuritySaving(true);
     try {
-      const nextConfig = await updateConfig(token, { newPin: pin });
+      const nextConfig = await updateConfig(token, { newPin: pin, pin: currentPin || undefined });
       setDraftConfig(nextConfig);
       setNewPin('');
+      setCurrentPin('');
       setSecuritySuccess('Code PIN enregistré (stocké sous forme chiffrée irréversible).');
     } catch (err: unknown) {
       setSecurityError(err instanceof Error ? err.message : 'Erreur serveur');
@@ -453,7 +459,21 @@ function TabSettings() {
             <span className="settings-field-label">
               Code PIN d'armement (4 chiffres) — {draftConfig.pinConfigured ? 'défini' : 'non défini : armement impossible'}
             </span>
-            <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+              {draftConfig.pinConfigured && (
+                <input
+                  className="ui-input"
+                  type={showPin ? 'text' : 'password'}
+                  inputMode="numeric"
+                  maxLength={8}
+                  placeholder="PIN actuel"
+                  aria-label="PIN actuel"
+                  value={currentPin}
+                  onChange={e => setCurrentPin(e.target.value.replace(/\D/g, ''))}
+                  style={{ maxWidth: '200px' }}
+                  autoComplete="off"
+                />
+              )}
               <input
                 className="ui-input"
                 type={showPin ? 'text' : 'password'}

@@ -8,7 +8,7 @@ import { Transform } from 'stream';
 import { spawn } from 'child_process';
 import { pool } from '../db/index.js';
 import {
-  startCamera, startHlsStream, stopHlsStream, heartbeatStream,
+  startCamera, startLiveStream, heartbeatStream,
   pauseCamera, resumeCamera,
   stopCamera,  getState,    getAllStates,
   detectCameraStreamUrl, scanLocalNetworkForCameraStreams,
@@ -29,7 +29,7 @@ import { go2rtcSource } from '../go2rtc/manager.js';
 import { raiseAlert } from '../alerts/engine.js';
 import { requestPiWake, requestPiSleep } from './cameraNodes.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
-import { getHostFromStreamUrl, maskStreamUrl, stripStreamCredentials } from '../utils/streamUtils.js';
+import { getHostFromStreamUrl, maskStreamUrl, stripStreamCredentials, isAllowedStreamUrl } from '../utils/streamUtils.js';
 import { signLivePrefix, signRecordingUrl, LIVE_URL_TTL_SECONDS } from '../security/urlSigning.js';
 import { numericIdParam } from '../utils/validators.js';
 import { requireDevice, requireDeviceIfPaired } from '../security/deviceAuth.js';
@@ -52,7 +52,7 @@ function normalizeDiscoveryPayload(body = {}) {
   const model = String(body.model || '').trim();
   const source = String(body.source || 'announce').trim() || 'announce';
 
-  if (!host || !streamUrl || !deviceId) return null;
+  if (!host || !deviceId || !isAllowedStreamUrl(streamUrl, { localOnly: true })) return null;
 
   return {
     deviceId,
@@ -96,6 +96,9 @@ function normalizeCreateCameraPayload(body = {}) {
   const rtspUrl = String(body.rtsp_url || body.streamUrl || '').trim();
   if (!name || !rtspUrl) {
     return { ok: false, error: 'Nom et URL RTSP requis' };
+  }
+  if (!isAllowedStreamUrl(rtspUrl)) {
+    return { ok: false, error: 'Adresse de flux invalide : rtsp:// ou http:// attendu' };
   }
 
   return {
@@ -283,7 +286,7 @@ router.post('/', requireAuth, requireAdmin, async (req, res) => {
 router.post('/announce', lanOnly, requireDeviceIfPaired(req => normalizeDiscoveryPayload(req.body)?.deviceId || ''), async (req, res) => {
   const payload = normalizeDiscoveryPayload(req.body);
   if (!payload) {
-    return res.status(400).json({ error: 'deviceId, host et streamUrl sont requis' });
+    return res.status(400).json({ error: 'deviceId, host et streamUrl (rtsp:// ou http:// sur le réseau local) sont requis' });
   }
 
   try {
@@ -335,7 +338,7 @@ router.get('/discoveries', requireAuth, async (_req, res) => {
 });
 
 // détection ciblée ou scan réseau
-router.get('/discover', requireAuth, async (req, res) => {
+router.get('/discover', requireAuth, requireAdmin, async (req, res) => {
   const host = String(req.query.host || '').trim();
   const abortController = new AbortController();
   const startedAt = Date.now();
@@ -388,9 +391,15 @@ router.get('/discover', requireAuth, async (req, res) => {
 });
 
 // scan MediaMTX
-router.get('/scan', requireAuth, async (req, res) => {
+router.get('/scan', requireAuth, requireAdmin, async (req, res) => {
   const foundCameras = [];
   const port = 9997;
+  // identifiants MediaMTX : seulement vers des caméras ajoutées par un admin, jamais vers
+  // n'importe quelle machine du réseau qui ouvre ce port
+  const trustedHosts = new Set(
+    (await pool.query('SELECT rtsp_url FROM cameras').catch(() => ({ rows: [] }))).rows
+      .map(row => getHostFromStreamUrl(row.rtsp_url))
+  );
   const auth = process.env.MEDIAMTX_USER
     ? Buffer.from(`${process.env.MEDIAMTX_USER}:${process.env.MEDIAMTX_PASSWORD || ''}`).toString('base64')
     : null;
@@ -441,7 +450,8 @@ router.get('/scan', requireAuth, async (req, res) => {
       const id = setTimeout(() => controller.abort(), 3500);
       const response = await fetch(`http://${ip}:${port}/v3/paths/list`, {
         signal: controller.signal,
-        headers: auth ? { 'Authorization': `Basic ${auth}` } : {}
+        redirect: 'error',
+        headers: auth && (ip === '127.0.0.1' || trustedHosts.has(ip)) ? { 'Authorization': `Basic ${auth}` } : {}
       });
       clearTimeout(id);
 
@@ -544,7 +554,9 @@ router.post('/:id/start', requireAuth, async (req, res) => {
       }
     }
 
-    await startHlsStream(camera);
+    if (!(await startLiveStream(camera))) {
+      return res.status(502).json({ error: 'Le flux n\'a pas pu démarrer' });
+    }
     raiseAlert({ ...alertBase, message: `Le flux de la caméra "${camera.name}" a été activé.` })
       .catch(err => console.error('[ALERT CAM START]', err));
     res.json({ message: 'Stream démarré', ...getState(req.params.id) });
@@ -570,7 +582,7 @@ router.post('/:id/stream/heartbeat', requireAuth, (req, res) => {
 });
 
 // pause
-router.post('/:id/pause', requireAuth, (req, res) => {
+router.post('/:id/pause', requireAuth, requireAdmin, (req, res) => {
   const ok = pauseCamera(req.params.id);
   if (!ok) return res.status(400).json({ error: 'Caméra non active' });
   res.json({ message: 'En pause', ...getState(req.params.id) });
@@ -589,7 +601,8 @@ router.post('/:id/resume', requireAuth, async (req, res) => {
 });
 
 // arrêt
-router.post('/:id/stop', requireAuth, async (req, res) => {
+// coupe aussi la détection : réservé aux admins, comme le désarmement
+router.post('/:id/stop', requireAuth, requireAdmin, async (req, res) => {
   stopCamera(req.params.id);
   try {
     const { rows } = await pool.query(

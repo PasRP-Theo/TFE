@@ -34,6 +34,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # copie complète : la production est mise à jour depuis celle-ci
 
       - name: Validate deploy path
         run: |
@@ -58,7 +59,8 @@ jobs:
             git remote add origin "$REPOSITORY_URL"
           fi
 
-          git fetch --prune origin
+          # depuis la copie du runner : fonctionne avec un dépôt privé, sans jeton GitHub sur le serveur
+          git fetch "$GITHUB_WORKSPACE" HEAD
           git reset --hard "$GITHUB_SHA"
           git clean -fdx \
             -e .env \

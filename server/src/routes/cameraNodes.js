@@ -6,16 +6,17 @@ import { fileURLToPath } from 'url';
 import os from 'os';
 import multer from 'multer';
 import { pool } from '../db/index.js';
-import { startCamera, startHlsStream, stopHlsStream, getState, triggerMotionRecording, RECORDINGS_DIR } from '../camera/manager.js';
+import { startCamera, stopCamera, startHlsStream, stopHlsStream, getState, triggerMotionRecording, RECORDINGS_DIR } from '../camera/manager.js';
 import { isSurveillanceArmed } from '../alerts/service.js';
 import { raiseAlert } from '../alerts/engine.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
-import { getHostFromStreamUrl, maskStreamUrl } from '../utils/streamUtils.js';
+import { getHostFromStreamUrl, maskStreamUrl, isAllowedStreamUrl } from '../utils/streamUtils.js';
 import { requireDevice, requireDeviceIfPaired, issueDeviceToken, revokeDeviceToken } from '../security/deviceAuth.js';
 import { lanOnly } from '../security/networkZone.js';
 import { logAudit } from '../audit/log.js';
 import { buildChildEnv } from '../utils/childEnv.js';
 import { publicCameraFields } from '../camera/credentials.js';
+import { go2rtcSource } from '../go2rtc/manager.js';
 
 const MAX_DEVICE_UPLOAD_BYTES = Number(process.env.MAX_DEVICE_UPLOAD_MB || 200) * 1024 * 1024;
 const deviceFromParam = req => String(req.params.deviceId || '').trim();
@@ -42,7 +43,11 @@ mkdirSync(OFFLINE_RECORDINGS_DIR, { recursive: true });
 
 const offlineStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, OFFLINE_RECORDINGS_DIR),
-  filename: (_req, file, cb) => cb(null, `offline_sync_${Date.now()}_${file.originalname}`),
+  // l'extension est imposée : un nom envoyé par l'appareil ne doit pas produire une page .html
+  filename: (_req, file, cb) => {
+    const stem = path.parse(String(file.originalname || '')).name.replace(/[^\w-]/g, '_').slice(0, 80);
+    cb(null, `offline_sync_${Date.now()}${stem ? `_${stem}` : ''}.mp4`);
+  },
 });
 const uploadOffline = multer({
   storage: offlineStorage,
@@ -103,7 +108,7 @@ function normalizeNodePayload(body = {}) {
   const model = String(body.model || 'Raspberry Pi Camera Node').trim();
   const source = String(body.source || 'pi-node').trim() || 'pi-node';
 
-  if (!deviceId || !host || !streamUrl) {
+  if (!deviceId || !host || !isAllowedStreamUrl(streamUrl, { localOnly: true })) {
     return null;
   }
 
@@ -156,6 +161,25 @@ async function upsertNode(payload) {
   return rows[0] || null;
 }
 
+/**
+ * L'adresse IP d'un Pi change (DHCP) : la caméra associée suit, sinon ses mouvements ne
+ * déclenchent plus ni flux ni enregistrement. Réservé aux appareils authentifiés par jeton :
+ * une annonce libre ne doit pas pouvoir détourner une caméra.
+ */
+async function followNodeAddress(app, previousUrl, node) {
+  if (!previousUrl || previousUrl === node.stream_url) return;
+  const { rows } = await pool.query(
+    'UPDATE cameras SET rtsp_url = $1 WHERE rtsp_url = $2 RETURNING *',
+    [node.stream_url, previousUrl]
+  );
+  for (const camera of rows) {
+    console.log(`[CAM ${camera.id}] Nouvelle adresse du noeud ${node.device_id} : ${maskStreamUrl(node.stream_url)}`);
+    stopCamera(camera.id);
+    if (camera.active && await isSurveillanceArmed()) await startCamera(camera);
+    await app.get('go2rtc:register')?.(camera.id, go2rtcSource(camera));
+  }
+}
+
 async function getConnectedHosts() {
   const { rows } = await pool.query('SELECT rtsp_url FROM cameras');
   return new Set(rows.map(row => getHostFromStreamUrl(row.rtsp_url)).filter(Boolean));
@@ -204,11 +228,17 @@ router.get('/:deviceId/sleep', lanOnly, requireDevice({ getDeviceId: deviceFromP
 router.post('/announce', lanOnly, requireDeviceIfPaired(req => normalizeNodePayload(req.body)?.deviceId || ''), async (req, res) => {
   const payload = normalizeNodePayload(req.body);
   if (!payload) {
-    return res.status(400).json({ error: 'deviceId, host et streamUrl sont requis' });
+    return res.status(400).json({ error: 'deviceId, host et streamUrl (rtsp:// ou http:// sur le réseau local) sont requis' });
   }
 
   try {
+    const authenticated = Boolean(req.device?.deviceId) && !req.device.unpaired && !req.device.legacy;
+    const { rows: known } = authenticated
+      ? await pool.query('SELECT stream_url FROM camera_nodes WHERE device_id = $1', [payload.deviceId])
+      : { rows: [] };
     const node = await upsertNode(payload);
+    await followNodeAddress(req.app, known[0]?.stream_url, node)
+      .catch(err => console.error('[CAM NODE ADDRESS]', err.message));
     const connectedHosts = await getConnectedHosts();
     res.status(200).json({
       message: 'Noeud camera enregistre',
@@ -381,6 +411,11 @@ router.post('/:deviceId/connect', requireAuth, requireAdmin, async (req, res) =>
       await client.query('ROLLBACK');
       return res.status(404).json({ error: 'Noeud camera introuvable' });
     }
+    // noeud enregistré avant la validation des annonces
+    if (!isAllowedStreamUrl(node.stream_url, { localOnly: true })) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ error: 'Adresse de flux refusée pour ce noeud' });
+    }
 
     const { rows: existingRows } = await client.query(
       'SELECT * FROM cameras WHERE rtsp_url = $1 LIMIT 1',
@@ -548,7 +583,7 @@ router.patch('/:deviceId/config', requireAuth, requireAdmin, async (req, res) =>
       ]
     );
     if (!rows[0]) return res.status(404).json({ error: 'Noeud introuvable' });
-    res.json({ message: 'Configuration mise à jour', node: rows[0] });
+    res.json({ message: 'Configuration mise à jour', node: { ...rows[0], stream_url: maskStreamUrl(rows[0].stream_url) } });
   } catch (err) {
     console.error('[NODE CONFIG PATCH]', err);
     res.status(500).json({ error: 'Erreur serveur' });

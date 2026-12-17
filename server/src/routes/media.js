@@ -68,7 +68,18 @@ export function createHlsRouter(hlsDir) {
 
 export function createRecordingsRouter(recordingsDir) {
   const router = Router();
-  const serveStatic = express.static(recordingsDir, { dotfiles: 'deny', index: false, fallthrough: false });
+  const serveStatic = express.static(recordingsDir, {
+    dotfiles: 'deny', index: false, fallthrough: false,
+    // ce dossier reçoit des fichiers envoyés par des appareils : jamais interprétés comme une page
+    setHeaders: (res, filePath) => {
+      if (path.extname(filePath).toLowerCase() === '.mp4') {
+        res.setHeader('Content-Type', 'video/mp4');
+      } else {
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Disposition', 'attachment');
+      }
+    },
+  });
 
   router.use(async (req, res, next) => {
     let decodedPath;
@@ -88,8 +99,9 @@ export function createRecordingsRouter(recordingsDir) {
       return res.status(500).end();
     }
     noStore(res);
-    // le lecteur intégré du navigateur (onglet « Ouvrir ») serait bloqué par la CSP API
-    res.removeHeader('Content-Security-Policy');
+    // le lecteur intégré du navigateur (onglet « Ouvrir ») serait bloqué par la CSP API :
+    // vidéo et styles du lecteur seulement, aucun script
+    res.setHeader('Content-Security-Policy', "default-src 'none'; media-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'");
     if (req.query.download === '1') {
       res.setHeader('Content-Disposition', `attachment; filename="${path.basename(decodedPath).replace(/"/g, '')}"`);
     }

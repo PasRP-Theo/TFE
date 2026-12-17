@@ -20,12 +20,16 @@ vi.mock('child_process', async (importOriginal) => ({
 vi.mock('../db/index.js', async () => ({ pool: (await import('../../test/db.js')).testDb.pool }));
 vi.mock('./push.js', () => ({ broadcastPush: vi.fn(async () => ({ sent: 1, failed: 0 })) }));
 vi.mock('../camera/manager.js', () => ({
-  startCamera: vi.fn(), startHlsStream: vi.fn(async () => {}), stopHlsStream: vi.fn(),
+  startCamera: vi.fn(), stopCamera: vi.fn(), startHlsStream: vi.fn(async () => {}), stopHlsStream: vi.fn(),
   getState: vi.fn(() => ({ status: 'stopped' })), triggerMotionRecording: vi.fn(), RECORDINGS_DIR: '.',
 }));
 vi.mock('../security/deviceAuth.js', () => ({
   requireDevice: () => (_req, _res, next) => next(),
-  requireDeviceIfPaired: () => (_req, _res, next) => next(),
+  // en-tête de test : appareil authentifié par jeton, sinon annonce libre
+  requireDeviceIfPaired: () => (req, _res, next) => {
+    req.device = { deviceId: req.body.deviceId, unpaired: req.headers['x-test-paired'] !== '1' };
+    next();
+  },
   issueDeviceToken: vi.fn(), revokeDeviceToken: vi.fn(),
 }));
 
@@ -66,6 +70,32 @@ const motion = () => fetch(`${base}/api/camera-nodes/motion`, {
   headers: { 'Content-Type': 'application/json' },
   body: JSON.stringify({ deviceId: 'pi-jardin', motion: true }),
 });
+const announce = (body, paired = false) => fetch(`${base}/api/camera-nodes/announce`, {
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json', ...(paired ? { 'X-Test-Paired': '1' } : {}) },
+  body: JSON.stringify({ deviceId: 'pi-jardin', name: 'Pi jardin', ...body }),
+});
+const moved = { host: '10.0.0.77', streamUrl: 'rtsp://10.0.0.77:8554/cam1' };
+const cameraUrl = async () => (await pool.query('SELECT rtsp_url FROM cameras WHERE id = 3')).rows[0].rtsp_url;
+
+describe('POST /api/camera-nodes/announce', () => {
+  it('Pi authentifié qui change d\'adresse IP : sa caméra suit', async () => {
+    expect((await announce(moved, true)).status).toBe(200);
+    expect(await cameraUrl()).toBe(moved.streamUrl);
+  });
+
+  it('annonce sans jeton : la caméra n\'est pas détournée', async () => {
+    expect((await announce(moved)).status).toBe(200);
+    expect(await cameraUrl()).toBe('rtsp://10.0.0.9:8554/cam1');
+  });
+
+  it('refuse une adresse qui n\'est pas un flux du réseau local', async () => {
+    for (const streamUrl of ['exec:sh', 'file:///etc/passwd', 'rtsp://example.com/x']) {
+      expect((await announce({ host: '10.0.0.9', streamUrl })).status).toBe(400);
+    }
+  });
+});
+
 const alerts = async () => (await pool.query('SELECT alert_type, level, title, camera_id FROM alerts')).rows;
 
 describe('POST /api/camera-nodes/motion (de bout en bout)', () => {

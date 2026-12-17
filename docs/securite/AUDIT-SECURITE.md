@@ -46,6 +46,27 @@ Tous les constats de code sont corrigés. Ce qui reste relève de la **configura
 | **Nouveau** — réinitialisation cassée (`TRUNCATE` sur tables référencées) | ✅ corrigé | `5182c87` |
 | **Nouveau** — désabonnement push non transmis au serveur | ✅ corrigé | `a1f07a7` |
 
+## Second audit (17 décembre 2026, site en production et branche `main`)
+
+| Constat | Statut |
+|---|---|
+| Limitation des connexions contournable (`X-Forwarded-For` choisi par le client) | ✅ `deploy/nginx/sentys-lan.conf` / ⚙️ à installer sur le serveur |
+| Verrouillage du compte utilisable pour bloquer le propriétaire | ✅ ne s'applique pas aux adresses où le compte s'est déjà connecté (30 jours) |
+| Essais illimités du second facteur avec un mot de passe volé | ✅ compteur remis à zéro seulement après la MFA, `/mfa` respecte le verrouillage |
+| Deux onglets ouverts : session révoquée à tort | ✅ délai de grâce de 15 s |
+| Annonce d'un appareil avec une adresse `exec:`, `file:` ou des options go2rtc (`#`) | ✅ `isAllowedStreamUrl` |
+| Fichier envoyé par un appareil servi comme une page HTML | ✅ extension imposée, type forcé, CSP |
+| go2rtc hérite des secrets du serveur | ✅ `buildChildEnv` |
+| Changement de PIN sans l'ancien PIN | ✅ PIN actuel exigé |
+| Arrêt d'une caméra, scan du réseau ouverts aux non-administrateurs | ✅ réservés aux administrateurs |
+| STOP puis START ne relance pas la caméra | ✅ `startLiveStream` |
+| Caméra IP sans Pi : aucune détection quand personne ne regarde | ✅ détecteur permanent (`AI_ALWAYS_ON`) |
+| Un Pi authentifié change d'adresse IP : sa caméra garde l'ancienne | ✅ `followNodeAddress` |
+| Dépendances vulnérables | ✅ 0 en production |
+| `DEVICE_AUTH=legacy`, HTTP sans TLS, port 4000 ouvert au LAN, agent non signé | ⚙️ configuration du serveur |
+
+PIN oublié : `UPDATE app_settings SET pin_hash = NULL WHERE id = 1;` puis en définir un nouveau dans les paramètres.
+
 ---
 
 *Rapport initial (constats avant correction) :*

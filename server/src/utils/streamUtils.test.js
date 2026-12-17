@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getHostFromStreamUrl, maskStreamUrl, stripStreamCredentials } from './streamUtils.js';
+import { getHostFromStreamUrl, maskStreamUrl, stripStreamCredentials, isAllowedStreamUrl } from './streamUtils.js';
 
 describe('getHostFromStreamUrl', () => {
   it('extrait le hostname d\'une URL RTSP', () => {
@@ -72,5 +72,28 @@ describe('stripStreamCredentials', () => {
 
   it('gère un mot de passe contenant des caractères spéciaux', () => {
     expect(stripStreamCredentials('rtsp://admin:p%40ss@cam.local/live')).toBe('rtsp://cam.local/live');
+  });
+});
+
+describe('isAllowedStreamUrl', () => {
+  it('accepte les adresses de flux', () => {
+    for (const url of ['rtsp://192.168.0.21:8554/cam', 'rtsp://u:p%23@10.0.0.2/live?a=1&b=2', 'http://192.168.0.30/stream']) {
+      expect(isAllowedStreamUrl(url)).toBe(true);
+    }
+  });
+
+  it('refuse fichiers, commandes et options go2rtc', () => {
+    for (const url of ['', 'file:///etc/passwd', 'exec:sh', 'exec://sh', 'concat:a|b', 'rtsp://h/x#raw=-f', 'rtsp://h/a b', '192.168.0.2']) {
+      expect(isAllowedStreamUrl(url)).toBe(false);
+    }
+  });
+
+  it('localOnly : uniquement le réseau local', () => {
+    const local = url => isAllowedStreamUrl(url, { localOnly: true });
+    expect(local('rtsp://192.168.0.21/cam')).toBe(true);
+    expect(local('rtsp://pi-jardin.local:8554/cam')).toBe(true);
+    expect(local('rtsp://example.com/cam')).toBe(false);
+    expect(local('http://127.0.0.1:1984/api')).toBe(false);
+    expect(local('http://localhost:1984/api')).toBe(false);
   });
 });

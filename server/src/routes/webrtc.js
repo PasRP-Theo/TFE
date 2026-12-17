@@ -6,6 +6,7 @@ import { logAudit } from '../audit/log.js';
 import { maskStreamUrl } from '../utils/streamUtils.js';
 
 const router = Router();
+const MAX_SDP_LENGTH = 64 * 1024; // une offre WebRTC fait quelques Ko
 
 // statut
 router.get('/status', requireAuth, (_req, res) => {
@@ -19,9 +20,18 @@ router.post(
   (req, res, next) => {
     // SDP texte brut
     let body = '';
+    let tooLarge = false;
     req.setEncoding('utf8');
-    req.on('data', (chunk) => { body += chunk; });
-    req.on('end', () => { req.sdpBody = body; next(); });
+    req.on('data', (chunk) => {
+      if (tooLarge) return;
+      body += chunk;
+      if (body.length > MAX_SDP_LENGTH) {
+        tooLarge = true;
+        body = '';
+        res.status(413).json({ error: 'Requête trop volumineuse' });
+      }
+    });
+    req.on('end', () => { if (!tooLarge) { req.sdpBody = body; next(); } });
   },
   async (req, res) => {
     if (!isReady()) {

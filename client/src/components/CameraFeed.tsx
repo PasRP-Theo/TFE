@@ -396,10 +396,11 @@ function getCameraStatusText(cam: Camera) {
 }
 
 // contrôles
-function CameraControls({ cam, onAction, surveillanceActive }: {
+function CameraControls({ cam, onAction, surveillanceActive, canStop }: {
   cam: Camera;
   onAction: (id: number, action: "start" | "pause" | "resume" | "stop") => void;
   surveillanceActive: boolean;
+  canStop: boolean;
 }) {
   const { id, status } = cam;
   return (
@@ -411,7 +412,7 @@ function CameraControls({ cam, onAction, surveillanceActive }: {
         <button type="button" className="cam-btn-start" disabled={!surveillanceActive} onClick={() => onAction(id, 'start')}>▶ START</button>}
       {/* {status === 'running'      && <button className="cam-btn-pause" onClick={() => onAction(id, 'pause')}>⏸ PAUSE</button>} */}
       {/* {status === 'paused'       && <button className="cam-btn-start" onClick={() => onAction(id, 'resume')}>▶ REPRENDRE</button>} */}
-      {(status === 'running' || status === 'paused' || status === 'reconnecting') &&
+      {canStop && (status === 'running' || status === 'paused' || status === 'reconnecting') &&
         <button className="cam-btn-stop" disabled={!surveillanceActive} onClick={() => onAction(id, 'stop')}>⏹ STOP</button>}
     </div>
   );
@@ -1068,7 +1069,7 @@ export default function CameraFeed({ onStatusChange }: {
             <div className="cam-screen-shell cam-screen-shell--focus-mode">
               <CameraScreen cam={focusedCam} openKey={focusOpenCountRef.current} />
             </div>
-            <CameraControls cam={focusedCam} onAction={handleAction} surveillanceActive={config.surveillanceMode} />
+            <CameraControls cam={focusedCam} onAction={handleAction} surveillanceActive={config.surveillanceMode} canStop={isAdmin} />
           </div>
           {isAdmin && (
             <button 
@@ -1116,7 +1117,7 @@ export default function CameraFeed({ onStatusChange }: {
                 </div>
               </div>
               <CameraScreen cam={cam} />
-              <CameraControls cam={cam} onAction={handleAction} surveillanceActive={config.surveillanceMode} />
+              <CameraControls cam={cam} onAction={handleAction} surveillanceActive={config.surveillanceMode} canStop={isAdmin} />
             </div>
           ))}
         </div>

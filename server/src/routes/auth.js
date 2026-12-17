@@ -51,6 +51,39 @@ export async function startSession(req, res, user) {
   return { token: signAccessToken(user), user: publicUser(user) };
 }
 
+/**
+ * Adresse depuis laquelle ce compte a déjà ouvert une session complète (MFA comprise) :
+ * le verrouillage du compte ne s'y applique pas. Sans cela, un tiers qui connaît
+ * l'identifiant pourrait bloquer le propriétaire à volonté. La limitation par IP
+ * (loginLimiter) reste active. La boucle locale est exclue : elle désigne un proxy
+ * mal configuré, donc n'importe quel client.
+ */
+async function isKnownAddress(userId, ip) {
+  if (!ip || /^(::1$|(::ffff:)?127\.)/.test(ip)) return false;
+  const { rows } = await pool.query(
+    `SELECT 1 FROM refresh_tokens
+     WHERE user_id = $1 AND ip_address = $2 AND created_at > NOW() - INTERVAL '30 days'
+     LIMIT 1`,
+    [userId, ip]
+  );
+  return rows.length > 0;
+}
+
+async function isLocked(userId, ip) {
+  const { rows } = await pool.query(
+    'SELECT (locked_until IS NOT NULL AND locked_until > NOW()) AS locked FROM users WHERE id = $1',
+    [userId]
+  );
+  return Boolean(rows[0]?.locked) && !(await isKnownAddress(userId, ip));
+}
+
+async function clearFailedLogins(userId) {
+  await pool.query(
+    'UPDATE users SET failed_login_count = 0, locked_until = NULL WHERE id = $1 AND (failed_login_count > 0 OR locked_until IS NOT NULL)',
+    [userId]
+  );
+}
+
 async function registerFailedLogin(userId) {
   await pool.query(
     `UPDATE users
@@ -136,7 +169,7 @@ export async function checkCredentials(req, username, password) {
     await logAudit(cleanUsername, 'LOGIN_FAILED', 'Identifiant inconnu', req.ip);
     return null;
   }
-  if (user.locked) {
+  if (user.locked && !(await isKnownAddress(user.id, req.ip))) {
     await burnPasswordCheck(password);
     await logAudit(user.username, 'LOGIN_LOCKED', 'Tentative sur un compte temporairement verrouillé', req.ip);
     return null;
@@ -148,13 +181,11 @@ export async function checkCredentials(req, username, password) {
     return null;
   }
   if (needsRehash) {
-    await pool.query(
-      'UPDATE users SET password = $2, failed_login_count = 0, locked_until = NULL WHERE id = $1',
-      [user.id, await hashPassword(password)]
-    );
-  } else if (user.failed_login_count > 0) {
-    await pool.query('UPDATE users SET failed_login_count = 0, locked_until = NULL WHERE id = $1', [user.id]);
+    await pool.query('UPDATE users SET password = $2 WHERE id = $1', [user.id, await hashPassword(password)]);
   }
+  // avec MFA, le compteur n'est remis à zéro qu'après le second facteur : sinon un mot de
+  // passe volé permettrait d'essayer des codes sans jamais atteindre le verrouillage
+  if (!user.totp_enabled) await clearFailedLogins(user.id);
   return { ...user, migratedHash: needsRehash };
 }
 
@@ -195,12 +226,18 @@ router.post('/mfa', loginLimiter, requireTrustedOrigin, async (req, res) => {
     if (!user || Number(user.token_version) !== Number(claims.tv)) {
       return res.status(401).json({ error: 'Étape de vérification expirée, reconnectez-vous' });
     }
+    // le jeton intermédiaire reste valable 5 min : le verrouillage s'applique aussi ici
+    if (await isLocked(user.id, req.ip)) {
+      await logAudit(user.username, 'LOGIN_LOCKED', 'Second facteur refusé : compte temporairement verrouillé', req.ip);
+      return res.status(401).json({ error: GENERIC_LOGIN_ERROR });
+    }
     const method = await verifySecondFactor(user.id, code);
     if (!method) {
       await registerFailedLogin(user.id);
       await logAudit(user.username, 'MFA_FAILED', 'Code de vérification incorrect', req.ip);
       return res.status(401).json({ error: 'Code incorrect' });
     }
+    await clearFailedLogins(user.id);
     await logAudit(user.username, 'LOGIN_SUCCESS', method === 'recovery' ? 'Connexion MFA (code de récupération)' : 'Connexion MFA (TOTP)', req.ip);
     res.json(await startSession(req, res, user));
   } catch (err) {

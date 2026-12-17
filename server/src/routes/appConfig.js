@@ -108,9 +108,9 @@ router.get('/', async (req, res) => {
   }
 });
 
-// limitation des tentatives uniquement pour les changements d'armement (PIN)
+// limitation des tentatives pour tout ce qui vérifie le PIN (armement, changement de PIN)
 function limitArmingAttempts(req, res, next) {
-  if (typeof req.body?.surveillanceMode === 'boolean') return pinLimiter(req, res, next);
+  if (typeof req.body?.surveillanceMode === 'boolean' || req.body?.newPin !== undefined) return pinLimiter(req, res, next);
   next();
 }
 
@@ -185,6 +185,12 @@ router.patch('/', requireAuth, requireAdmin, limitArmingAttempts, async (req, re
         await logAudit(req.user.username, 'PIN_FAILED', 'Code PIN incorrect (armement)', req.ip);
         return res.status(403).json({ error: 'Code PIN incorrect' });
       }
+    }
+
+    // changer le PIN exige l'ancien : sinon une session admin volée suffirait à désarmer
+    if (nextPin !== undefined && current.pin_hash && !verifyPin(pinAttempt, current.pin_hash)) {
+      await logAudit(req.user.username, 'PIN_FAILED', 'Code PIN actuel incorrect (changement de PIN)', req.ip);
+      return res.status(403).json({ error: 'Code PIN actuel incorrect' });
     }
 
     const values = {
