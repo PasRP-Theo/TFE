@@ -29,6 +29,9 @@ RTSP_PATH         = "cam1"      # nom du flux RTSP
 MOTION_SNAPSHOT_INTERVAL = 1    # une photo par seconde en mode IDLE
 MOTION_THRESHOLD         = 25   # différence de pixel pour considérer un changement
 MOTION_MIN_PIXELS        = 300  # nombre min de pixels changés pour déclencher
+MOTION_BLOCK             = 8    # taille (pixels) des blocs servant à regrouper les pixels changés
+MOTION_BLOCK_FILL        = 0.25 # part de pixels changés pour qu'un bloc compte
+MOTION_GLOBAL_RATIO      = 0.7  # au-delà de cette part de l'image : changement d'éclairage
 STREAM_IDLE_TIMEOUT      = 60   # arrêt auto après 60s sans mouvement
 WAKE_STREAM_TIMEOUT      = 300  # arrêt auto après 5min si réveil manuel
 SNAPSHOT_WIDTH           = 320  # résolution réduite pour économiser le CPU
@@ -284,13 +287,14 @@ def stop_stream():
     clean_shm()
 
 
-def notify_motion(active: bool):
+def notify_motion(active: bool, reason: str = 'motion'):
     """Notifie le serveur qu'un mouvement a été détecté (ou terminé).
-    Le serveur met à jour camera_nodes.last_motion_at et affiche le badge dans le dashboard."""
+    Le serveur met à jour camera_nodes.last_motion_at et affiche le badge dans le dashboard.
+    reason='wake' : le flux démarre parce qu'un utilisateur regarde, ce n'est pas un mouvement."""
     try:
         r = SERVER.post(
             f"{SERVER_URL}/api/camera-nodes/motion",
-            json={"deviceId": DEVICE_ID, "motion": active},
+            json={"deviceId": DEVICE_ID, "motion": active, "reason": reason},
             timeout=5,
         )
         if r.status_code == 200:
@@ -316,18 +320,22 @@ def check_wake_signal() -> bool:
     return False
 
 
-def check_sleep_signal() -> bool:
-    """Vérifie si l'interface web a demandé l'arrêt du stream (clic sur Stop)."""
+def check_stream_status():
+    """Pendant le stream : (arrêt demandé par un clic sur Stop, âge en secondes du dernier mouvement).
+    La caméra étant occupée par MediaMTX, c'est l'IA du serveur qui surveille le flux ;
+    l'âge vaut None s'il est inconnu."""
     try:
         r = SERVER.get(
             f"{SERVER_URL}/api/camera-nodes/{DEVICE_ID}/sleep",
             timeout=3,
         )
         if r.status_code == 200:
-            return r.json().get("sleep", False)
+            data = r.json()
+            age = data.get("motionAgeSeconds")
+            return bool(data.get("sleep", False)), (max(0.0, float(age)) if age is not None else None)
     except Exception:
         pass
-    return False
+    return False, None
 
 
 def capture_snapshot(out_path: Path) -> bool:
@@ -347,19 +355,50 @@ def capture_snapshot(out_path: Path) -> bool:
         return False
 
 
+def largest_moving_zone(changed) -> int:
+    """Nombre de pixels changés dans la plus grande zone d'un seul tenant.
+    L'image est découpée en blocs ; les blocs assez modifiés qui se touchent forment une zone.
+    Le bruit du capteur, dispersé, ne forme pas de zone."""
+    import numpy as np
+    rows, cols = changed.shape[0] // MOTION_BLOCK, changed.shape[1] // MOTION_BLOCK
+    counts = (changed[:rows * MOTION_BLOCK, :cols * MOTION_BLOCK]
+              .reshape(rows, MOTION_BLOCK, cols, MOTION_BLOCK).sum(axis=(1, 3)))
+    active = {(int(r), int(c)) for r, c in np.argwhere(counts >= MOTION_BLOCK * MOTION_BLOCK * MOTION_BLOCK_FILL)}
+    best = 0
+    while active:
+        stack, size = [active.pop()], 0
+        while stack:
+            r, c = stack.pop()
+            size += int(counts[r, c])
+            for nr in (r - 1, r, r + 1):
+                for nc in (c - 1, c, c + 1):
+                    if (nr, nc) in active:
+                        active.remove((nr, nc))
+                        stack.append((nr, nc))
+        best = max(best, size)
+    return best
+
+
 def images_differ(path_a: Path, path_b: Path) -> bool:
-    """Compare deux snapshots pixel par pixel en niveaux de gris.
-    Retourne True si plus de MOTION_MIN_PIXELS pixels ont changé de plus de MOTION_THRESHOLD.
-    Niveaux de gris = 3x moins de données à traiter (1 canal au lieu de RGB)."""
+    """Compare deux snapshots en niveaux de gris.
+    Retourne True si une zone d'un seul tenant de plus de MOTION_MIN_PIXELS pixels a changé
+    de plus de MOTION_THRESHOLD. Un changement de lumière de toute l'image est ignoré."""
     try:
         from PIL import Image
         import numpy as np
         # Conversion en niveaux de gris pour réduire la charge CPU
-        img_a = np.array(Image.open(path_a).convert('L'), dtype=np.int16)
-        img_b = np.array(Image.open(path_b).convert('L'), dtype=np.int16)
-        # Compte les pixels dont la différence dépasse le seuil
-        changed = int(np.sum(np.abs(img_a - img_b) > MOTION_THRESHOLD))
-        return changed > MOTION_MIN_PIXELS
+        img_a = np.array(Image.open(path_a).convert('L'), dtype=np.float32)
+        img_b = np.array(Image.open(path_b).convert('L'), dtype=np.float32)
+        # Un pixel n'a changé que si la variation d'éclairage commune à toute l'image ne l'explique pas,
+        # qu'elle s'ajoute (exposition auto, reflet) ou qu'elle multiplie (nuage, lampe allumée)
+        diff = img_b - img_a
+        gain = (np.median(img_b) + 1) / (np.median(img_a) + 1)
+        changed = ((np.abs(diff - np.median(diff)) > MOTION_THRESHOLD)
+                   & (np.abs(img_b - img_a * gain) > MOTION_THRESHOLD))
+        # Presque tout a changé d'un coup : lampe allumée ou éteinte, pas un déplacement
+        if changed.mean() > MOTION_GLOBAL_RATIO:
+            return False
+        return largest_moving_zone(changed) > MOTION_MIN_PIXELS
     except ImportError:
         # Fallback si PIL/numpy non installé : compare juste la taille des fichiers
         try:
@@ -484,6 +523,7 @@ def main():
     snap_b             = SNAPSHOT_DIR / 'snap_b.jpg'
     snap_toggle        = False   # alterne entre snap_a et snap_b pour comparer
     prev_snap          = None    # snapshot précédent pour comparaison
+    motion_pending     = False   # changement vu sur une photo, à confirmer sur la suivante
     last_wake_check    = 0.0
     WAKE_CHECK_INTERVAL   = 0.5  # vérifie le signal wake toutes les 500ms
     SERVER_LOSS_TOLERANCE = 3    # attend 3 échecs consécutifs avant d'arrêter le stream
@@ -563,7 +603,7 @@ def main():
                     print("[WAKE] Démarrage demandé par l'interface web")
                     ready = start_stream()
                     if ready:
-                        notify_motion(True)
+                        notify_motion(True, reason='wake')
                         stream_state      = 'STREAMING'
                         wake_mode         = True   # démarrage manuel → timeout de 5min
                         last_motion_time  = now
@@ -579,8 +619,17 @@ def main():
 
             if capture_snapshot(cur_snap):
                 if prev_snap is not None and prev_snap.exists():
-                    if images_differ(prev_snap, cur_snap):
+                    if not images_differ(prev_snap, cur_snap):
+                        motion_pending = False
+                    elif not motion_pending:
+                        # À confirmer avec la photo suivante, prise aussitôt : une lampe allumée
+                        # change une seule photo, quelqu'un qui bouge en change plusieurs
+                        motion_pending = True
+                        prev_snap = cur_snap
+                        continue
+                    else:
                         print("[MOTION] Mouvement détecté !")
+                        motion_pending = False
                         last_motion_time = now
 
                         if online:
@@ -617,7 +666,11 @@ def main():
         elif stream_state == 'STREAMING':
 
             # Vérifie si l'utilisateur a cliqué Stop dans le dashboard
-            if online and check_sleep_signal():
+            stop_requested, motion_age = check_stream_status() if online else (False, None)
+            if motion_age is not None:
+                # l'IA du serveur voit encore quelqu'un : le stream continue
+                last_motion_time = max(last_motion_time, time.time() - motion_age)
+            if stop_requested:
                 print("[SLEEP] Arrêt demandé par l'interface web")
                 stop_stream()
                 notify_motion(False)

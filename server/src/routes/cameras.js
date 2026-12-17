@@ -27,7 +27,7 @@ import { discoverOnvifDevices } from '../camera/onvif.js';
 import { connectCamera, CameraConnectError, CAMERA_BRANDS } from '../camera/connectCamera.js';
 import { go2rtcSource } from '../go2rtc/manager.js';
 import { raiseAlert } from '../alerts/engine.js';
-import { requestPiWake, requestPiSleep } from './cameraNodes.js';
+import { requestPiWake, requestPiSleep, recordNodeMotion } from './cameraNodes.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
 import { getHostFromStreamUrl, maskStreamUrl, stripStreamCredentials, isAllowedStreamUrl } from '../utils/streamUtils.js';
 import { signLivePrefix, signRecordingUrl, LIVE_URL_TTL_SECONDS } from '../security/urlSigning.js';
@@ -704,12 +704,14 @@ router.post('/:id/motion', lanOnly, requireDevice({ allowInternal: true }), asyn
     const detectionLabel = req.body?.label || null;
     const detectionType  = req.body?.type  || null;
     triggerMotionRecording(req.params.id, 30, resolveCameraSourceUrl(rows[0]));
+    heartbeatStream(req.params.id); // l'inactivité des spectateurs ne coupe pas un flux où ça bouge
 
     // badge mouvement + historique (statistiques), rattachés au noeud de la caméra
     const host = getHostFromStreamUrl(rows[0].rtsp_url);
     if (host) {
       const updateRes = await pool.query('UPDATE camera_nodes SET last_motion_at = NOW() WHERE host = $1 RETURNING device_id', [host]);
       let deviceId = updateRes.rows[0]?.device_id || null;
+      if (deviceId) recordNodeMotion(deviceId);
 
       // caméra IP sans Pi : noeud virtuel « détecteur IA »
       if (!deviceId) {

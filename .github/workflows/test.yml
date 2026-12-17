@@ -2,7 +2,8 @@ name: Unit Tests
 
 on:
   push:
-    branches: [ "main" ]
+    # essai/** : tester sur GitHub avant de mettre en production (seul main déploie)
+    branches: [ "main", "essai/**" ]
   pull_request:
     branches: [ "main" ]
 
@@ -137,6 +138,25 @@ jobs:
           name: sbom-${{ github.sha }}
           path: sbom/
           retention-days: 90
+
+  test-agent:
+    name: Test Agent Pi (Python)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet numpy pillow requests
+
+      - name: Run unit tests
+        run: |
+          python3 -m py_compile server/motion_detector.py
+          "$RUNNER_TEMP/venv/bin/python" -m unittest discover -s pi -p 'test_*.py' -v
 
   # ETSI EN 303 645 §5.3 : l'agent distribué aux Pi doit être signé
   agent-signature:

@@ -34,6 +34,29 @@ export function requestPiSleep(deviceId) {
   streamSleepRequests.set(String(deviceId), true);
 }
 
+// réveils transmis au Pi : le démarrage qui suit vient d'un clic sur START, pas d'un mouvement.
+// Nécessaire pour les agents antérieurs, qui n'envoient pas `reason`.
+const WAKE_START_WINDOW_MS = 45_000;
+const wakeDeliveredAt = new Map();
+
+function isWakeStart(deviceId, reason) {
+  const deliveredAt = wakeDeliveredAt.get(deviceId);
+  wakeDeliveredAt.delete(deviceId);
+  if (reason) return reason === 'wake';
+  return deliveredAt !== undefined && Date.now() - deliveredAt < WAKE_START_WINDOW_MS;
+}
+
+// dernier mouvement vu par noeud (Pi ou IA) : le Pi garde son flux ouvert tant qu'il est récent.
+// En mémoire : les dates en base n'ont pas de fuseau horaire.
+const lastMotionSeen = new Map();
+
+export function recordNodeMotion(deviceId) {
+  lastMotionSeen.set(String(deviceId), Date.now());
+}
+
+// mouvement analysé par l'IA sans rien reconnaître : historique et enregistrement, mais pas d'alerte
+const ALERT_UNRECOGNIZED_MOTION = process.env.ALERT_UNRECOGNIZED_MOTION === 'true';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PROJECT_ROOT_CN = path.resolve(__dirname, '..', '..', '..');
 const AI_SCRIPT = path.join(PROJECT_ROOT_CN, 'server', 'motion_detector.py');
@@ -212,7 +235,10 @@ router.get('/', requireAuth, async (_req, res) => {
 router.get('/:deviceId/wake', lanOnly, requireDevice({ getDeviceId: deviceFromParam }), (req, res) => {
   const deviceId = String(req.params.deviceId || '').trim();
   const wake = streamWakeRequests.get(deviceId) || false;
-  if (wake) streamWakeRequests.delete(deviceId);
+  if (wake) {
+    streamWakeRequests.delete(deviceId);
+    wakeDeliveredAt.set(deviceId, Date.now());
+  }
   res.json({ wake });
 });
 
@@ -221,7 +247,8 @@ router.get('/:deviceId/sleep', lanOnly, requireDevice({ getDeviceId: deviceFromP
   const deviceId = String(req.params.deviceId || '').trim();
   const sleep = streamSleepRequests.get(deviceId) || false;
   if (sleep) streamSleepRequests.delete(deviceId);
-  res.json({ sleep });
+  const seenAt = lastMotionSeen.get(deviceId);
+  res.json({ sleep, motionAgeSeconds: seenAt === undefined ? null : (Date.now() - seenAt) / 1000 });
 });
 
 // annonce Pi
@@ -265,6 +292,24 @@ router.post('/motion', lanOnly, requireDevice({ getDeviceId: deviceFromBody }), 
     if (!Number.isNaN(parsed.getTime())) detectedAt = parsed;
   }
 
+  // START : on affiche le flux (même désarmé), sans mouvement, enregistrement ni alerte
+  if (motion && isWakeStart(deviceId, String(req.body.reason || ''))) {
+    try {
+      const { rows } = await pool.query(
+        'UPDATE camera_nodes SET last_seen_at = NOW() WHERE device_id = $1 RETURNING *',
+        [deviceId]
+      );
+      if (!rows[0]) return res.status(404).json({ error: 'Noeud camera introuvable' });
+      const { rows: camRows } = await pool.query('SELECT * FROM cameras WHERE rtsp_url = $1 LIMIT 1', [rows[0].stream_url]);
+      if (camRows[0]) startHlsStream(camRows[0]).catch(err => console.error('[WAKE STREAM START]', err.message));
+      else console.warn(`[WAKE] Aucune caméra liée à stream_url=${maskStreamUrl(rows[0].stream_url)}`);
+      return res.json({ message: 'Flux démarré à la demande', node: serializeNode(rows[0], await getConnectedHosts()) });
+    } catch (err) {
+      console.error('[CAM NODE WAKE]', err);
+      return res.status(500).json({ error: 'Erreur serveur lors du démarrage du flux' });
+    }
+  }
+
   try {
     const { rows } = await pool.query(
       `UPDATE camera_nodes
@@ -287,6 +332,7 @@ router.post('/motion', lanOnly, requireDevice({ getDeviceId: deviceFromBody }), 
     }
 
     if (motion) {
+      recordNodeMotion(deviceId);
       await pool.query(
         `INSERT INTO camera_node_motion_events (device_id, motion, detected_at)
          VALUES ($1, $2, $3)`,
@@ -338,6 +384,13 @@ router.post('/motion', lanOnly, requireDevice({ getDeviceId: deviceFromBody }), 
         try {
           classification = await classifyNodeMotion(node.stream_url);
         } catch { /* fallback */ }
+
+        // `analyzed` absent (IA en panne, flux illisible) : on alerte, par prudence.
+        // Le détecteur continue de regarder le flux et alertera si quelqu'un apparaît ensuite.
+        if (classification.type === 'motion' && classification.analyzed && !ALERT_UNRECOGNIZED_MOTION) {
+          console.log(`[CLASSIFY] ${camLabel} : rien de reconnu, pas d'alerte`);
+          return;
+        }
 
         const confSuffix = classification.confidence > 0 ? ` (${Math.round(classification.confidence * 100)}%)` : '';
         const alertTitle   = `${classification.label}${confSuffix} — ${camLabel}`;

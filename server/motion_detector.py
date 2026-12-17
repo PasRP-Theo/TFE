@@ -221,24 +221,32 @@ def get_cameras_from_db():
         return []
 
 
-def analyze_snapshot(rtsp_url: str, max_attempts: int = 10) -> dict:
+def analyze_snapshot(rtsp_url: str, duration: float = 12.0, interval: float = 0.5) -> dict:
     """
-    Mode one-shot : ouvre le flux, prend la première frame utilisable,
-    exécute YOLO dessus et retourne un dict JSON.
+    Mode one-shot : regarde le flux pendant `duration` secondes, exécute YOLO toutes les
+    `interval` secondes et retourne un dict JSON dès qu'un objet est reconnu.
     Utilisé par cameraNodes.js quand un Pi node signale un mouvement.
+    "analyzed" : l'IA a vraiment pu regarder le flux (sinon le serveur alerte par prudence).
     """
     cap = cv2.VideoCapture(rtsp_url)
-    result = {"type": "motion", "label": "Mouvement détecté", "confidence": 0.0}
+    result = {"type": "motion", "label": "Mouvement détecté", "confidence": 0.0, "analyzed": False}
+    deadline = time.time() + duration
+    next_look = 0.0
 
-    for _ in range(max_attempts):
+    while time.time() < deadline:
         ret, frame = cap.read()
         if not ret:
             time.sleep(0.3)
             continue
+        if time.time() < next_look:
+            continue
+        next_look = time.time() + interval
         small = cv2.resize(frame, (640, 360))
         type_en, label_fr, conf = classify_frame(small)
+        if USE_YOLO:
+            result["analyzed"] = True
         if type_en != "unknown" and label_fr:
-            result = {"type": type_en, "label": label_fr, "confidence": round(conf, 2)}
+            result.update(type=type_en, label=label_fr, confidence=round(conf, 2))
             break
 
     cap.release()

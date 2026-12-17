@@ -2,7 +2,9 @@ import { describe, it, expect, vi, beforeAll, beforeEach, afterAll } from 'vites
 import { EventEmitter } from 'events';
 import express from 'express';
 
-// YOLO simulé : le processus Python « répond » une personne détectée à 91 %
+// YOLO simulé : le processus Python « répond » une personne détectée à 91 %, sauf indication du test
+const PERSON = { type: 'person', label: 'Personne', confidence: 0.91, analyzed: true };
+const yolo = vi.hoisted(() => ({ answer: null }));
 vi.mock('child_process', async (importOriginal) => ({
   ...(await importOriginal()),
   spawn: vi.fn(() => {
@@ -11,7 +13,7 @@ vi.mock('child_process', async (importOriginal) => ({
     proc.stderr = new EventEmitter();
     proc.kill = vi.fn();
     setImmediate(() => {
-      proc.stdout.emit('data', '{"type":"person","label":"Personne","confidence":0.91}\n');
+      proc.stdout.emit('data', `${JSON.stringify(yolo.answer)}\n`);
       proc.emit('close', 0);
     });
     return proc;
@@ -34,9 +36,9 @@ vi.mock('../security/deviceAuth.js', () => ({
 }));
 
 const { testDb } = await import('../../test/db.js');
-const { default: router } = await import('./cameraNodes.js');
+const { default: router, requestPiWake, recordNodeMotion } = await import('./cameraNodes.js');
 const { broadcastPush } = await import('./push.js');
-const { triggerMotionRecording } = await import('../camera/manager.js');
+const { triggerMotionRecording, startHlsStream } = await import('../camera/manager.js');
 const { pool } = testDb;
 
 let server;
@@ -53,6 +55,7 @@ beforeAll(async () => {
 beforeEach(async () => {
   await testDb.reset();
   vi.clearAllMocks();
+  yolo.answer = PERSON;
   await pool.query(
     `INSERT INTO camera_nodes (device_id, name, host, stream_url, location)
      VALUES ('pi-jardin', 'Pi jardin', '10.0.0.9', 'rtsp://10.0.0.9:8554/cam1', 'Jardin')`
@@ -65,11 +68,13 @@ afterAll(async () => {
   await testDb.close();
 });
 
-const motion = () => fetch(`${base}/api/camera-nodes/motion`, {
+const motion = (extra = {}) => fetch(`${base}/api/camera-nodes/motion`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json' },
-  body: JSON.stringify({ deviceId: 'pi-jardin', motion: true }),
+  body: JSON.stringify({ deviceId: 'pi-jardin', motion: true, ...extra }),
 });
+const poll = async (signal) => (await fetch(`${base}/api/camera-nodes/pi-jardin/${signal}`)).json();
+const motionEvents = async () => (await pool.query('SELECT device_id FROM camera_node_motion_events')).rows;
 const announce = (body, paired = false) => fetch(`${base}/api/camera-nodes/announce`, {
   method: 'POST',
   headers: { 'Content-Type': 'application/json', ...(paired ? { 'X-Test-Paired': '1' } : {}) },
@@ -139,5 +144,78 @@ describe('POST /api/camera-nodes/motion (de bout en bout)', () => {
     });
     await new Promise(resolve => setTimeout(resolve, 200));
     expect(await alerts()).toEqual([]);
+  });
+});
+
+// laisse partir les enregistrements différés (3 s) des tests précédents
+const flushRecordings = () => new Promise(resolve => setTimeout(resolve, 3200));
+
+describe('mouvement non reconnu par l\'IA', () => {
+  beforeAll(flushRecordings);
+
+  it('gardé dans l\'historique et enregistré, sans alerte ni notification', async () => {
+    yolo.answer = { type: 'motion', label: 'Mouvement détecté', confidence: 0, analyzed: true };
+    expect((await motion({ reason: 'motion' })).status).toBe(200);
+    await vi.waitFor(() => expect(triggerMotionRecording).toHaveBeenCalledWith(3, 30), { timeout: 5000 });
+    expect(await motionEvents()).toHaveLength(1);
+    expect(await alerts()).toEqual([]);
+    expect(broadcastPush).not.toHaveBeenCalled();
+  });
+
+  it('IA en panne ou flux illisible : alerte quand même', async () => {
+    yolo.answer = { type: 'motion', label: 'Mouvement détecté', confidence: 0, analyzed: false };
+    await motion({ reason: 'motion' });
+    await vi.waitFor(async () => expect(await alerts()).toHaveLength(1));
+  });
+});
+
+describe('START depuis le site', () => {
+  beforeAll(flushRecordings);
+
+  const expectOnlyStream = async () => {
+    expect(startHlsStream).toHaveBeenCalledWith(expect.objectContaining({ id: 3 }));
+    await new Promise(resolve => setTimeout(resolve, 3300)); // l'enregistrement partirait après 3 s
+    expect(triggerMotionRecording).not.toHaveBeenCalled();
+    expect(await motionEvents()).toEqual([]);
+    expect(await alerts()).toEqual([]);
+  };
+
+  it('agent à jour : flux démarré, sans mouvement, enregistrement ni alerte', async () => {
+    expect((await motion({ reason: 'wake' })).status).toBe(200);
+    await expectOnlyStream();
+  });
+
+  it('ancien agent (sans reason) : le réveil transmis est reconnu, une seule fois', async () => {
+    requestPiWake('pi-jardin');
+    expect(await poll('wake')).toEqual({ wake: true });
+    await motion();
+    await expectOnlyStream();
+    await motion();
+    expect(await motionEvents()).toHaveLength(1);
+  }, 10000);
+
+  it('fonctionne aussi surveillance désarmée', async () => {
+    await pool.query('UPDATE app_settings SET surveillance_mode = false WHERE id = 1');
+    await motion({ reason: 'wake' });
+    expect(startHlsStream).toHaveBeenCalledTimes(1);
+  });
+
+  it('un vrai mouvement juste après un réveil reste un mouvement', async () => {
+    requestPiWake('pi-jardin');
+    await poll('wake');
+    await motion({ reason: 'motion' });
+    expect(await motionEvents()).toHaveLength(1);
+  });
+});
+
+describe('GET /api/camera-nodes/:deviceId/sleep', () => {
+  it('indique l\'âge du dernier mouvement vu', async () => {
+    recordNodeMotion('pi-jardin');
+    const body = await poll('sleep');
+    expect(body.sleep).toBe(false);
+    expect(body.motionAgeSeconds).toBeGreaterThanOrEqual(0);
+    expect(body.motionAgeSeconds).toBeLessThan(5);
+    const other = await fetch(`${base}/api/camera-nodes/pi-inconnu/sleep`);
+    expect(await other.json()).toEqual({ sleep: false, motionAgeSeconds: null });
   });
 });
